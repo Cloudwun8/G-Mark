@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>G-Mark Dashboard V3</title>
+<style>
+body {
+    font-family: Arial;
+    background: #111;
+    color: #eee;
+    text-align: center;
+}
+button {
+    padding: 10px 20px;
+    margin: 10px;
+    font-size: 16px;
+}
+canvas {
+    width: 500px;
+    height: 350px;
+    border: 1px solid #444;
+}
+</style>
+</head>
+<body>
+
+<h1>Benchmark v2 (CPU + GPU + AI)</h1>
+
+<label>
+Test Duration (seconds, 0 = unlimited):
+<input type="number" id="duration" value="15" min="0" style="width:80px;">
+</label>
+
+<button onclick="startTest()">Start Test</button>
+<button onclick="stopTest()">Stop</button>
+
+<div>
+<p>FPS: <span id="fps">0</span></p>
+<p>CPU (ops/sec): <span id="cpu">0</span></p>
+<p>AI (ops/sec): <span id="ai">0</span></p>
+<p>Time: <span id="time">0</span>s</p>
+<h2>Score: <span id="score">0</span></h2>
+</div>
+
+<canvas id="glcanvas" width="500" height="350"></canvas>
+
+<script>
+let running = false;
+let startTime = 0;
+let testDuration = 15;
+let scoringEnabled = true;
+let endTimeout = null;
+// metrics
+let cpuOps = 0;
+let aiOps = 0;
+
+// FPS
+let fps = 0, frames = 0;
+let lastTime = performance.now();
+
+// Workers
+let cpuWorkers = [];
+let aiWorker = null;
+
+// WebGL
+const canvas = document.getElementById("glcanvas");
+const gl = canvas.getContext("webgl");
+
+const vs = `
+attribute vec2 pos;
+void main(){ gl_Position = vec4(pos,0,1); }
+`;
+
+const fs = `
+precision highp float;
+uniform float time;
+
+void main(){
+    vec2 uv = gl_FragCoord.xy / vec2(500.0,350.0);
+    float x = uv.x;
+    float y = uv.y;
+
+    for(int i=0;i<1000;i++){
+        x = sin(x*y + float(i) + time);
+        y = cos(y*x + float(i));
+    }
+
+    gl_FragColor = vec4(x,y,x*y,1.0);
+}
+`;
+
+function shader(type, src){
+    let s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return s;
+}
+
+let prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+let buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+-1,-1, 1,-1, -1,1, 1,1
+]), gl.STATIC_DRAW);
+
+let pos = gl.getAttribLocation(prog,"pos");
+gl.enableVertexAttribArray(pos);
+gl.vertexAttribPointer(pos,2,gl.FLOAT,false,0,0);
+
+let timeLoc = gl.getUniformLocation(prog,"time");
+
+// CPU Worker
+function createCPUWorker(){
+    return new Worker(URL.createObjectURL(new Blob([`
+        function run(){
+            let start = performance.now();
+            let ops = 0;
+            let x = Math.random();
+
+            while(performance.now() - start < 100){
+                x = Math.sin(x) * Math.cos(x);
+                ops++;
+            }
+
+            postMessage(ops);
+            setTimeout(run,0);
+        }
+        run();
+    `])));
+}
+
+// AI Worker
+function createAIWorker(){
+    return new Worker(URL.createObjectURL(new Blob([`
+        function run(){
+            let size = 120;
+            let ops = 0;
+
+            let A = new Float32Array(size*size);
+            let B = new Float32Array(size*size);
+
+            for(let i=0;i<A.length;i++){
+                A[i]=Math.random();
+                B[i]=Math.random();
+            }
+
+            for(let i=0;i<size;i++){
+                for(let j=0;j<size;j++){
+                    let sum=0;
+                    for(let k=0;k<size;k++){
+                        sum += A[i*size+k]*B[k*size+j];
+                        ops++;
+                    }
+                }
+            }
+
+            postMessage(ops);
+            setTimeout(run,0);
+        }
+        run();
+    `])));
+}
+
+// Render loop (GPU ONLY)
+function render(){
+    if(!running) return;
+
+    let now = performance.now();
+    gl.uniform1f(timeLoc, now * 0.001);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+
+    frames++;
+    if(now - lastTime >= 1000){
+        fps = frames;
+        frames = 0;
+        lastTime = now;
+        document.getElementById("fps").innerText = fps;
+    }
+
+    let elapsed = ((now - startTime)/1000).toFixed(1);
+    document.getElementById("time").innerText = elapsed;
+
+    requestAnimationFrame(render);
+}
+
+// Start
+function startTest(){
+    if(running) return;
+
+    running = true;
+    startTime = performance.now();
+    cpuOps = 0;
+    aiOps = 0;
+
+    // Read user input
+    testDuration = parseInt(document.getElementById("duration").value) || 0;
+    scoringEnabled = testDuration > 0;
+
+    let cores = navigator.hardwareConcurrency || 4;
+
+    for(let i=0;i<cores;i++){
+        let w = createCPUWorker();
+        w.onmessage = e => cpuOps += e.data;
+        cpuWorkers.push(w);
+    }
+
+    aiWorker = createAIWorker();
+    aiWorker.onmessage = e => aiOps += e.data;
+
+    render();
+
+    // Only auto-end if duration > 0
+    if(scoringEnabled){
+        endTimeout = setTimeout(endTest, testDuration * 1000);
+    } else {
+        document.getElementById("score").innerText = "Running (no limit)";
+    }
+}
+
+// Stop
+function stopTest(){
+    running = false;
+
+    cpuWorkers.forEach(w=>w.terminate());
+    cpuWorkers = [];
+
+    if(aiWorker) aiWorker.terminate();
+
+    if(endTimeout) {
+        clearTimeout(endTimeout);
+        endTimeout = null;
+    }
+}
+
+// Score
+function computeScore(cpu, ai, fps){
+    let cpuScore = cpu / 500000;   // normalized ops/sec
+    let aiScore  = ai  / 2000000;
+    let gpuScore = fps / 60;
+
+    return Math.floor(
+        cpuScore * 0.4 +
+        aiScore  * 0.3 +
+        gpuScore * 0.3
+    ) * 1000;
+}
+
+// End
+function endTest(){
+    stopTest();
+
+    let seconds = (performance.now() - startTime) / 1000;
+
+    let cpuPerSec = Math.floor(cpuOps / seconds);
+    let aiPerSec  = Math.floor(aiOps / seconds);
+
+    document.getElementById("cpu").innerText = cpuPerSec;
+    document.getElementById("ai").innerText  = aiPerSec;
+
+    if(!scoringEnabled){
+        document.getElementById("score").innerText = "No score (unlimited mode)";
+        return;
+    }
+
+    let score = computeScore(cpuPerSec, aiPerSec, fps);
+
+    let grade = "Unknown";
+    if(score < 500) grade = "Very Low";
+    else if(score < 1000) grade = "Low";
+    else if(score < 2000) grade = "Mid-range";
+    else if(score < 3500) grade = "High-end";
+    else grade = "Extreme";
+
+    document.getElementById("score").innerText =
+        score + " (" + grade + ")";
+}
+</script>
+
+</body>
+</html>
